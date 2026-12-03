@@ -1,0 +1,267 @@
+name: Build Multi-Platform Binaries
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version tag (e.g., v1.0.0) - required for release creation'
+        required: true
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu
+            runner: ubuntu-latest
+            dockerfile: Dockerfile.ubuntu
+            output: Rembgcpp-ubuntu-x86_64
+
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            dockerfile: Dockerfile.ubuntu-arm64
+            output: Rembgcpp-linux-arm64
+            docker_platform: linux/arm64
+
+          - platform: macos
+            runner: macos-latest
+            output: Rembgcpp-macos-arm64
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      # Linux build (Ubuntu) via Docker
+      - name: Build ${{ matrix.platform }} binary (Docker)
+        if: matrix.platform != 'macos'
+        run: |
+          if [ -n "${{ matrix.docker_platform }}" ]; then
+            docker build --platform ${{ matrix.docker_platform }} -f ${{ matrix.dockerfile }} -t Rembgcpp-${{ matrix.platform }} .
+          else
+            docker build -f ${{ matrix.dockerfile }} -t Rembgcpp-${{ matrix.platform }} .
+          fi
+          docker create --name extract Rembgcpp-${{ matrix.platform }}
+          docker cp extract:/app/Rembgcpp ./${{ matrix.output }}
+          docker cp extract:/app/lib ./lib 2>/dev/null || true
+          docker rm extract
+
+      # macOS build (native)
+      - name: Install OpenCV and ONNX Runtime (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          brew install opencv onnxruntime pkg-config
+
+      - name: Build macOS ARM64 binary with ML support
+        if: matrix.platform == 'macos'
+        run: |
+          make ML=1 TARGET=local OUTPUT=${{ matrix.output }} CXXFLAGS="-std=c++17 -O3 -Wall"
+
+      # Verify binary
+      - name: Verify binary
+        run: |
+          ls -lh ${{ matrix.output }}
+          file ${{ matrix.output }}
+          chmod +x ${{ matrix.output }}
+
+      # Generate checksum
+      - name: Generate SHA256 checksum
+        run: |
+          shasum -a 256 ${{ matrix.output }} > ${{ matrix.output }}.sha256
+          cat ${{ matrix.output }}.sha256
+
+      # Upload artifacts
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.output }}
+          path: |
+            ${{ matrix.output }}
+            ${{ matrix.output }}.sha256
+
+  # ---- Windows (MSVC) ------------------------------------------------------
+  # Rembgcpp is ported to Windows. Builds Rembgcpp-windows-x64.zip with
+  # Rembgcpp.exe + OpenCV/ONNX Runtime DLLs + bundled ISNet model.
+  build-windows:
+    name: Build windows-x64
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Fetch Windows dependencies (inside workspace)
+        shell: pwsh
+        run: pwsh -ExecutionPolicy Bypass -File scripts/fetch-windows-deps.ps1
+
+      - name: Build (MSVC)
+        shell: cmd
+        run: build-windows.bat
+
+      - name: Bundle recommended ML model
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\Rembgcpp-windows-x64\models | Out-Null
+          curl.exe -fsSL -o dist\Rembgcpp-windows-x64\models\isnet-general-use.onnx `
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx"
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist\Rembgcpp-windows-x64\* `
+            -DestinationPath dist\Rembgcpp-windows-x64.zip -Force
+
+      - name: Checksum
+        shell: pwsh
+        run: |
+          Get-FileHash -Algorithm SHA256 dist\Rembgcpp-windows-x64.zip |
+            ForEach-Object { "$($_.Hash)  Rembgcpp-windows-x64.zip" } |
+            Set-Content dist\Rembgcpp-windows-x64.zip.sha256
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: Rembgcpp-windows-x64
+          path: |
+            dist/Rembgcpp-windows-x64.zip
+            dist/Rembgcpp-windows-x64.zip.sha256
+
+  release:
+    name: Create Release
+    needs: [build, build-windows]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      # Set version variable
+      - name: Set version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
+          else
+            echo "tag=${{ github.ref_name }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Download Ubuntu binary
+        uses: actions/download-artifact@v5
+        with:
+          name: Rembgcpp-ubuntu-x86_64
+          path: ./dist
+
+      - name: Download macOS binary
+        uses: actions/download-artifact@v5
+        with:
+          name: Rembgcpp-macos-arm64
+          path: ./dist
+
+      - name: Download Linux ARM64 binary
+        uses: actions/download-artifact@v5
+        with:
+          name: Rembgcpp-linux-arm64
+          path: ./dist
+
+      - name: Download Windows package
+        uses: actions/download-artifact@v5
+        with:
+          name: Rembgcpp-windows-x64
+          path: ./dist
+
+      # Bundle the recommended ML model so consumers fetch a versioned, first-party asset
+      # (no third-party dependency at deploy time). ISNet general-use is the default model;
+      # the binary's default normalization (mean 0.5 / std 1.0) matches it.
+      - name: Bundle ML model (ISNet general-use)
+        run: |
+          cd dist
+          curl -fsSL -o isnet-general-use.onnx \
+            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx"
+          sha256sum isnet-general-use.onnx > isnet-general-use.onnx.sha256
+          ls -la isnet-general-use.onnx
+
+      # Create combined checksums file
+      - name: Create checksums.txt
+        run: |
+          cd dist
+          cat *.sha256 > checksums.txt
+          echo "=== Checksums ==="
+          cat checksums.txt
+
+      # Create GitHub Release
+      - name: Create Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          files: |
+            dist/Rembgcpp-ubuntu-x86_64
+            dist/Rembgcpp-linux-arm64
+            dist/Rembgcpp-macos-arm64
+            dist/Rembgcpp-windows-x64.zip
+            dist/Rembgcpp-windows-x64.zip.sha256
+            dist/isnet-general-use.onnx
+            dist/checksums.txt
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## Rembgcpp ${{ steps.version.outputs.tag }}
+
+            Multi-platform background removal binaries with **ML mode enabled by default**. Default ML mode requires `--model <path|name>`; pass `--grabcut` to opt out to OpenCV GrabCut. `--ml` is accepted but is a no-op because ML is already the default. `rmbg2` is a registered model name (supply `rmbg2.onnx`).
+
+            ### Downloads
+
+            | Platform | Binary | Runtime Library | Use Case |
+            |----------|--------|-----------------|----------|
+            | Linux x86_64 | `Rembgcpp-ubuntu-x86_64` | ONNX Runtime `onnxruntime-linux-x64-1.19.2` | Servers |
+            | Linux ARM64 | `Rembgcpp-linux-arm64` | ONNX Runtime `onnxruntime-linux-aarch64-1.19.2` | ARM workers |
+            | macOS ARM64 | `Rembgcpp-macos-arm64` | Homebrew `opencv` and `onnxruntime` | Development |
+            | Windows x64 | `Rembgcpp-windows-x64.zip` | bundled `onnxruntime.dll` + `opencv_world4100.dll` | Windows servers/desktops |
+
+            ### Installation (Windows)
+
+            ```powershell
+            # Extract Rembgcpp-windows-x64.zip, then:
+            .\Rembgcpp.exe -i input.jpg -o output.png --model .\models\isnet-general-use.onnx
+            .\Rembgcpp.exe -i input.jpg -o output.png --grabcut
+            .\Rembgcpp.exe -i input.jpg -o output.png --model rmbg2   # needs .\models\rmbg2.onnx
+            ```
+
+            ### Installation (Linux)
+
+            ```bash
+            wget https://github.com/${{ github.repository }}/releases/download/${{ steps.version.outputs.tag }}/Rembgcpp-ubuntu-x86_64
+            # Linux also needs the arch-matching ONNX Runtime 1.19.2 library.
+            # ... place libonnxruntime.so.1 next to the binary or under ./lib/.
+            chmod +x Rembgcpp-ubuntu-x86_64
+            ./Rembgcpp-ubuntu-x86_64 -i input.jpg -o output.png --model /path/to/u2net.onnx
+            ./Rembgcpp-ubuntu-x86_64 -i input.jpg -o output.png --grabcut
+            ```
+
+            ### Runtime Notes
+
+            Linux binaries statically bundle OpenCV, libstdc++, libgcc; dynamic `libonnxruntime.so.1`, RUNPATH `$ORIGIN:$ORIGIN/lib`, glibc >= 2.34. Windows bundles OpenCV + ONNX Runtime DLLs; needs Microsoft Visual C++ 2015-2022 Redistributable (app-local DLLs also staged). macOS builds are development-only.
+
+            ### Checksums
+
+            See `checksums.txt` for SHA256 verification hashes.
+
+            ### Documentation
+
+            - [README](https://github.com/${{ github.repository }}#readme)
+            - [Windows build](https://github.com/${{ github.repository }}/blob/main/README-WINDOWS.md)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

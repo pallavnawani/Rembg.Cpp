@@ -1,0 +1,67 @@
+# --- Build outputs (inside repo, never committed) ---
+build/
+build-*/
+build\windows-x64/
+dist/
+out/
+*.obj
+*.o
+*.exe
+*.dll
+*.lib
+*.pdb
+*.exp
+*.ilk
+*.idb
+*.manifest
+*.res
+NUL
+
+# --- CMake generated ---
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+*.cmake
+!CMakeLists.txt
+cmake-build-*/
+CMakeUserPresets.json
+
+# --- Fetched third-party dependencies (downloaded INSIDE repo, not committed) ---
+third_party/_downloads/
+third_party/_opencv_extract/
+third_party/opencv/
+third_party/onnxruntime/
+third_party/*.zip
+third_party/*.tgz
+third_party/*.nupkg
+third_party/*.exe
+
+# --- Tooling caches / venvs (inside repo) ---
+.venv/
+venv/
+.pip-cache/
+__pycache__/
+*.pyc
+.tmp/
+tmp/
+.temp/
+
+# --- Secrets / local ---
+.env
+.env.*
+!.env.example
+git-credentials
+*.pem
+id_rsa
+*.key
+
+# --- ONNX model weights (not committed by default; synthetic tests/fixtures/*.onnx still tracked) ---
+/models/
+*.onnx.tmp
+!tests/fixtures/*.onnx
+
+# --- misc ---
+.DS_Store
+Thumbs.db
+*.swp
